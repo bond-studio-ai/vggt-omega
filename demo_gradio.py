@@ -6,16 +6,14 @@
 
 import argparse
 import gc
-import glob
 import os
-import shutil
-from datetime import datetime
+from functools import partial
 
-import cv2
 import gradio as gr
 import numpy as np
 import torch
 
+from demo_inputs import DEFAULT_MAX_FRAMES, list_input_paths, prepare_uploads
 from visual_util import predictions_to_glb
 from vggt_omega.models import VGGTOmega
 from vggt_omega.utils.load_fn import load_and_preprocess_images
@@ -34,12 +32,12 @@ def load_model(checkpoint_path: str) -> VGGTOmega:
     return model.to("cuda")
 
 
-def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
+def run_model(target_dir: str, model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRAMES) -> dict:
     print(f"Processing images from {target_dir}")
-
-    image_names = sorted(glob.glob(os.path.join(target_dir, "images", "*")))
-    if len(image_names) == 0:
-        raise gr.Error("No images found. Please upload images or a video first.")
+    try:
+        image_names = list_input_paths(target_dir, max_frames)
+    except (OSError, ValueError) as error:
+        raise gr.Error(str(error)) from error
 
     images = load_and_preprocess_images(image_names, image_resolution=image_resolution).to("cuda")
     print(f"Preprocessed images shape: {tuple(images.shape)}")
@@ -103,66 +101,19 @@ def unproject_depth_map_to_point_map(depth_map: np.ndarray, extrinsic: np.ndarra
     )
 
 
-def file_path(file_data) -> str:
-    if isinstance(file_data, dict):
-        if "name" in file_data:
-            return file_data["name"]
-        if "path" in file_data:
-            return file_data["path"]
-        if file_data.get("video") is not None:
-            return file_path(file_data["video"])
-    if hasattr(file_data, "name"):
-        return file_data.name
-    return str(file_data)
+def handle_uploads(input_video, input_images, video_sample_fps=1.0, *, max_frames=DEFAULT_MAX_FRAMES):
+    try:
+        return prepare_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
+    except (OSError, ValueError) as error:
+        raise gr.Error(str(error)) from error
 
 
-def handle_uploads(input_video, input_images, video_sample_fps=1.0):
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    target_dir = os.path.join("demo_outputs", f"input_images_{timestamp}")
-    target_dir_images = os.path.join(target_dir, "images")
-    os.makedirs(target_dir_images, exist_ok=True)
-
-    image_paths = []
-    if input_images is not None:
-        for item in input_images:
-            src_path = file_path(item)
-            dst_path = os.path.join(target_dir_images, os.path.basename(src_path))
-            shutil.copy(src_path, dst_path)
-            image_paths.append(dst_path)
-
-    if input_video is not None:
-        video_path = file_path(input_video)
-        video = cv2.VideoCapture(video_path)
-        fps = video.get(cv2.CAP_PROP_FPS)
-        video_sample_fps = max(float(video_sample_fps), 0.1)
-        frame_interval = max(int(round((fps if fps and fps > 0 else 1) / video_sample_fps)), 1)
-
-        frame_idx = 0
-        saved_idx = 0
-        while True:
-            ok, frame = video.read()
-            if not ok:
-                break
-            if frame_idx % frame_interval == 0:
-                image_path = os.path.join(target_dir_images, f"{saved_idx:06}.png")
-                cv2.imwrite(image_path, frame)
-                image_paths.append(image_path)
-                saved_idx += 1
-            frame_idx += 1
-        video.release()
-
-    image_paths = sorted(image_paths)
-    return target_dir, image_paths
-
-
-def update_gallery_on_upload(input_video, input_images, video_sample_fps):
+def update_gallery_on_upload(input_video, input_images, video_sample_fps, *, max_frames=DEFAULT_MAX_FRAMES):
     if not input_video and not input_images:
         return None, "None", None, "Upload images or a video."
-    target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps)
-    return None, target_dir, image_paths, "Upload complete. Click Reconstruct."
+    target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
+    progress = f"Kept {len(image_paths)} source frames (limit {max_frames}). Click Reconstruct."
+    return None, target_dir, image_paths, progress
 
 
 def gradio_demo(
@@ -175,6 +126,8 @@ def gradio_demo(
     show_cam=True,
     mask_sky=False,
     max_points_k=1000,
+    *,
+    max_frames=DEFAULT_MAX_FRAMES,
 ):
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
         raise gr.Error("Please upload images or a video first.")
@@ -184,10 +137,8 @@ def gradio_demo(
     gc.collect()
     torch.cuda.empty_cache()
 
-    target_dir_images = os.path.join(target_dir, "images")
-    all_files = sorted(os.listdir(target_dir_images))
-
-    predictions = run_model(target_dir, model, image_resolution)
+    predictions = run_model(target_dir, model, image_resolution, max_frames)
+    frame_count = len(predictions["images"])
     prediction_save_path = os.path.join(target_dir, "predictions.npz")
     np.savez(prediction_save_path, **predictions)
 
@@ -218,7 +169,7 @@ def gradio_demo(
 
     return (
         glbfile,
-        f"Reconstruction complete: {len(all_files)} frames.",
+        f"Reconstruction complete: {frame_count} frames.",
     )
 
 
@@ -305,7 +256,9 @@ lake_speedboat_video = "examples/lake_speedboat.mp4"
 desert_road_video = "examples/desert_road.mp4"
 
 
-def build_ui(model: VGGTOmega, image_resolution: int):
+def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRAMES):
+    update_gallery = partial(update_gallery_on_upload, max_frames=max_frames)
+
     def reconstruct(
         target_dir,
         conf_thres,
@@ -325,6 +278,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             show_cam,
             mask_sky,
             max_points_k,
+            max_frames=max_frames,
         )
 
     theme = gr.themes.Ocean()
@@ -456,7 +410,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             mask_sky,
             max_points_k,
         ):
-            target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps)
+            target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
             glbfile, log_msg = reconstruct(
                 target_dir,
                 conf_thres,
@@ -495,17 +449,17 @@ def build_ui(model: VGGTOmega, image_resolution: int):
         )
 
         input_video.change(
-            fn=update_gallery_on_upload,
+            fn=update_gallery,
             inputs=[input_video, input_images, video_sample_fps],
             outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
         )
         input_images.change(
-            fn=update_gallery_on_upload,
+            fn=update_gallery,
             inputs=[input_video, input_images, video_sample_fps],
             outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
         )
         video_sample_fps.change(
-            fn=update_gallery_on_upload,
+            fn=update_gallery,
             inputs=[input_video, input_images, video_sample_fps],
             outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
         )
@@ -549,17 +503,21 @@ def parse_args():
     parser = argparse.ArgumentParser(description="VGGT-Omega Gradio demo")
     parser.add_argument("--checkpoint", required=True, help="Local VGGT-Omega checkpoint path.")
     parser.add_argument("--image-resolution", type=int, default=512, help="Input image resolution. Default: 512.")
+    parser.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES, help="Maximum source frames per reconstruction (default: %(default)s).")
     parser.add_argument("--server-name", default="0.0.0.0")
     parser.add_argument("--server-port", type=int, default=7860)
     parser.add_argument("--share", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.max_frames < 1:
+        parser.error("--max-frames must be positive")
+    return args
 
 
 def main():
     args = parse_args()
     print(f"Loading checkpoint from {args.checkpoint}")
     model = load_model(args.checkpoint)
-    demo = build_ui(model, args.image_resolution)
+    demo = build_ui(model, args.image_resolution, args.max_frames)
     demo.queue(max_size=20).launch(
         server_name=args.server_name,
         server_port=args.server_port,
