@@ -95,12 +95,17 @@ Launch the Gradio demo with a local checkpoint path:
 ```bash
 python demo_gradio.py \
   --checkpoint checkpoints/VGGT-Omega-1B-512/model.pt \
-  --image-resolution 512
+  --image-resolution 512 \
+  --max-frames 50
 ```
 
 The demo accepts uploaded images or a video, runs camera and depth inference,
 and visualizes the depth-unprojected point cloud and predicted cameras as a GLB
-scene.
+scene. The default budget is 50 source frames across all uploads. Images are kept
+in upload order, followed by sampled video frames in capture order until the
+budget is filled. The gallery reports how many frames were kept. Select fewer
+images, lower the video sampling rate for longer coverage, or choose a frame
+limit that fits the available GPU memory using the benchmark below.
 
 ## Runtime and GPU Memory
 
