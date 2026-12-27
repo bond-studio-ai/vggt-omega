@@ -54,7 +54,7 @@ def prepare_uploads(input_video, input_images, video_sample_fps=1.0, *, max_fram
     if max_frames < 1:
         raise ValueError("The frame limit must be positive.")
     if len(input_images) > max_frames:
-        raise ValueError(f"Select at most {max_frames} images.")
+        raise ValueError(f"The upload exceeds the {max_frames}-frame limit. Select fewer images.")
     sample_fps = float(video_sample_fps)
     if not math.isfinite(sample_fps) or sample_fps <= 0:
         raise ValueError("The video sampling rate must be positive and finite.")

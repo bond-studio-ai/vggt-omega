@@ -101,17 +101,13 @@ def unproject_depth_map_to_point_map(depth_map: np.ndarray, extrinsic: np.ndarra
     )
 
 
-def handle_uploads(input_video, input_images, video_sample_fps=1.0, *, max_frames=DEFAULT_MAX_FRAMES):
-    try:
-        return prepare_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
-    except (OSError, ValueError) as error:
-        raise gr.Error(str(error)) from error
-
-
 def update_gallery_on_upload(input_video, input_images, video_sample_fps, *, max_frames=DEFAULT_MAX_FRAMES):
     if not input_video and not input_images:
         return None, "None", None, "Upload images or a video."
-    target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
+    try:
+        target_dir, image_paths = prepare_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
+    except (OSError, ValueError) as error:
+        return None, "None", None, str(error)
     progress = f"Kept {len(image_paths)} source frames (limit {max_frames}). Click Reconstruct."
     return None, target_dir, image_paths, progress
 
@@ -410,7 +406,9 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             mask_sky,
             max_points_k,
         ):
-            target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
+            _, target_dir, image_paths, progress = update_gallery(input_video, input_images, video_sample_fps)
+            if not image_paths:
+                return None, progress, target_dir, None
             glbfile, log_msg = reconstruct(
                 target_dir,
                 conf_thres,

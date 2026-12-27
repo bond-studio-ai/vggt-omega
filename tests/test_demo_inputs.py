@@ -43,9 +43,23 @@ class DemoInputsTest(unittest.TestCase):
             list_input_paths(target, 4)
 
     def test_excess_images_fail_before_staging(self):
-        with self.assertRaisesRegex(ValueError, "Select at most 2 images"):
+        with self.assertRaisesRegex(ValueError, "exceeds the 2-frame limit"):
             prepare_uploads(None, ["one.png", "two.png", "three.png"], max_frames=2)
         self.assertFalse(Path("demo_outputs").exists())
+
+    def test_rejected_upload_clears_previous_gallery_and_reconstruction_target(self):
+        from demo_gradio import update_gallery_on_upload
+
+        image = self.image("previous", "view.png", b"previous upload")
+        _, target, gallery, _ = update_gallery_on_upload(None, [image], 1.0, max_frames=1)
+        self.assertTrue(Path(target).is_dir())
+        self.assertEqual(len(gallery), 1)
+
+        model, target, gallery, message = update_gallery_on_upload(None, [image, image], 1.0, max_frames=1)
+        self.assertIsNone(model)
+        self.assertEqual(target, "None")
+        self.assertIsNone(gallery)
+        self.assertIn("exceeds the 1-frame limit", message)
 
     def test_frame_write_failure_releases_video_and_removes_partial_upload(self):
         with patch("demo_inputs.cv2.VideoCapture") as capture, patch("demo_inputs.cv2.imwrite", return_value=False):
