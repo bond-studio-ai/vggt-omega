@@ -57,9 +57,59 @@ class DemoInputsTest(unittest.TestCase):
 
         model, target, gallery, message = update_gallery_on_upload(None, [image, image], 1.0, max_frames=1)
         self.assertIsNone(model)
-        self.assertEqual(target, "None")
+        self.assertIsNone(target)
         self.assertIsNone(gallery)
         self.assertIn("exceeds the 1-frame limit", message)
+
+    def test_reconstruction_and_visualization_reject_non_uploads(self):
+        import gradio as gr
+        from demo_gradio import gradio_demo, update_visualization
+
+        outside = self.image("outside", "sample.png", b"unchanged").parent
+        root = Path("demo_outputs").resolve()
+        root.mkdir()
+        (root / "input_images_link").symlink_to(outside, target_is_directory=True)
+        for path in (outside, root, root / "input_images_link", root / ".." / "outside"):
+            with self.subTest(path=path), patch("demo_gradio.run_model") as run, patch("demo_gradio.np.load") as load:
+                with self.assertRaises(ValueError):
+                    list_input_paths(str(path), 5)
+                with self.assertRaises(gr.Error):
+                    gradio_demo(str(path), None, 250)
+                self.assertIsNone(update_visualization(str(path), 20, False, False, True, False, 1000)[0])
+                run.assert_not_called()
+                load.assert_not_called()
+
+    def test_upload_rejects_links_in_inputs_and_outputs(self):
+        from demo_gradio import glb_path
+        from demo_inputs import upload_child, upload_directory
+
+        source = self.image("sample", "sample.png", b"data")
+        target, paths = prepare_uploads(None, [source])
+        folder = upload_directory(target)
+        scene = Path(glb_path(target, 20, False, False, True, False, 1000))
+        self.assertEqual(scene.parent, folder)
+        scene.symlink_to(source)
+        with self.assertRaises(ValueError):
+            glb_path(target, 20, False, False, True, False, 1000)
+        (folder / "predictions.npz").symlink_to(source)
+        with self.assertRaises(ValueError):
+            upload_child(folder, "predictions.npz")
+        Path(paths[0]).unlink()
+        Path(paths[0]).symlink_to(source)
+        with self.assertRaises(ValueError):
+            list_input_paths(target, 5)
+        Path(paths[0]).unlink()
+        (folder / "images").rmdir()
+        (folder / "images").symlink_to(source.parent, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            list_input_paths(target, 5)
+
+    def test_output_root_cannot_be_a_symlink(self):
+        source = self.image("sample", "sample.png", b"data")
+        Path("demo_outputs").symlink_to(source.parent, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            prepare_uploads(None, [source])
+        self.assertEqual(list(source.parent.iterdir()), [source])
 
     def test_frame_write_failure_releases_video_and_removes_partial_upload(self):
         with patch("demo_inputs.cv2.VideoCapture") as capture, patch("demo_inputs.cv2.imwrite", return_value=False):
@@ -71,6 +121,19 @@ class DemoInputsTest(unittest.TestCase):
                 prepare_uploads("video.mp4", [], max_frames=3)
         video.release.assert_called_once_with()
         self.assertEqual(list(Path("demo_outputs").iterdir()), [])
+
+
+class DemoStateTest(unittest.TestCase):
+    def test_gradio_keeps_upload_target_out_of_client_parameters(self):
+        from demo_gradio import build_ui
+
+        demo = build_ui(None, 250)
+        self.addCleanup(demo.close)
+        endpoints = demo.get_api_info()["named_endpoints"]
+        for endpoint in ("/reconstruct", "/update_visualization"):
+            names = {p["parameter_name"] for p in endpoints[endpoint]["parameters"]}
+            self.assertIn("conf_thres", names)
+            self.assertNotIn("target_dir", names)
 
 
 if __name__ == "__main__":

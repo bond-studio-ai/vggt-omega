@@ -107,6 +107,10 @@ budget is filled. The gallery reports how many frames were kept. Select fewer
 images, lower the video sampling rate for longer coverage, or choose a frame
 limit that fits the available GPU memory using the benchmark below.
 
+Gradio keeps the active upload directory in server-side session state. Reconstruction and
+visualization use the same staged files under `demo_outputs`. Upload again after clearing
+the session. The demo rejects symbolic links in upload and output paths.
+
 ## Runtime and GPU Memory
 
 We benchmark the end-to-end peak GPU memory usage of `VGGT-Omega-1B-512` on a

@@ -13,6 +13,8 @@ import trimesh
 from matplotlib import colormaps
 from scipy.spatial.transform import Rotation
 
+from demo_inputs import list_input_paths, upload_child, upload_directory
+
 
 def predictions_to_glb(
     predictions: dict,
@@ -202,15 +204,14 @@ def compute_camera_faces(cone_shape: trimesh.Trimesh) -> np.ndarray:
 
 
 def apply_sky_mask(conf: np.ndarray, target_dir: str) -> np.ndarray:
-    image_dir = os.path.join(target_dir, "images")
-    image_names = sorted(os.listdir(image_dir))
+    mask_dir = upload_child(upload_directory(target_dir), "sky_masks")
+    image_paths = list_input_paths(target_dir, len(conf))
     height, width = conf.shape[-2:]
     masks = []
     skyseg_session = None
 
-    for image_name in image_names:
-        image_path = os.path.join(image_dir, image_name)
-        mask_path = os.path.join(target_dir, "sky_masks", image_name)
+    for image_path in image_paths:
+        mask_path = str(upload_child(mask_dir, os.path.basename(image_path)))
         if os.path.exists(mask_path):
             sky_mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
         else:

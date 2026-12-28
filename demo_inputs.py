@@ -9,6 +9,36 @@ import cv2
 
 
 DEFAULT_MAX_FRAMES = 50
+_UPLOAD_PREFIX = "input_images_"
+
+
+def _output_root() -> Path:
+    root = Path.cwd() / "demo_outputs"
+    if root.is_symlink():
+        raise ValueError("Invalid demo output root.")
+    return root
+
+
+def upload_directory(target_dir: str) -> Path:
+    if not isinstance(target_dir, str) or not target_dir:
+        raise ValueError("Upload images or a video first.")
+    target = Path(target_dir)
+    if (
+        target.parent != _output_root()
+        or not target.name.startswith(_UPLOAD_PREFIX)
+        or target.is_symlink()
+        or not target.is_dir()
+        or target.resolve(strict=True) != target
+    ):
+        raise ValueError("Invalid upload directory.")
+    return target
+
+
+def upload_child(parent: Path, name: str) -> Path:
+    child = parent / name
+    if name in ("", ".", "..") or child.name != name or child.is_symlink():
+        raise ValueError("Invalid upload file.")
+    return child
 
 
 def file_path(file_data) -> str:
@@ -59,9 +89,9 @@ def prepare_uploads(input_video, input_images, video_sample_fps=1.0, *, max_fram
     if not math.isfinite(sample_fps) or sample_fps <= 0:
         raise ValueError("The video sampling rate must be positive and finite.")
 
-    outputs = Path("demo_outputs")
+    outputs = _output_root()
     outputs.mkdir(exist_ok=True)
-    target_dir = Path(tempfile.mkdtemp(prefix="input_images_", dir=outputs))
+    target_dir = Path(tempfile.mkdtemp(prefix=_UPLOAD_PREFIX, dir=outputs))
     image_dir = target_dir / "images"
     image_paths = []
     try:
@@ -82,8 +112,13 @@ def prepare_uploads(input_video, input_images, video_sample_fps=1.0, *, max_fram
 
 
 def list_input_paths(target_dir: str, max_frames: int) -> list[str]:
-    with os.scandir(Path(target_dir) / "images") as entries:
-        paths = list(islice((entry.path for entry in entries if entry.is_file()), max_frames + 1))
+    image_dir = upload_child(upload_directory(target_dir), "images")
+    paths = []
+    with os.scandir(image_dir) as entries:
+        for entry in islice(entries, max_frames + 1):
+            if not entry.is_file(follow_symlinks=False):
+                raise ValueError("Unexpected entry in upload images.")
+            paths.append(entry.path)
     if len(paths) > max_frames:
         raise ValueError(f"The reconstruction exceeds the limit of {max_frames} frames.")
     if not paths:
