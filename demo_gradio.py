@@ -13,7 +13,7 @@ import gradio as gr
 import numpy as np
 import torch
 
-from demo_inputs import DEFAULT_MAX_FRAMES, list_input_paths, prepare_uploads
+from demo_inputs import DEFAULT_MAX_FRAMES, list_input_paths, prepare_uploads, upload_child, upload_directory
 from visual_util import predictions_to_glb
 from vggt_omega.models import VGGTOmega
 from vggt_omega.utils.load_fn import load_and_preprocess_images
@@ -103,11 +103,11 @@ def unproject_depth_map_to_point_map(depth_map: np.ndarray, extrinsic: np.ndarra
 
 def update_gallery_on_upload(input_video, input_images, video_sample_fps, *, max_frames=DEFAULT_MAX_FRAMES):
     if not input_video and not input_images:
-        return None, "None", None, "Upload images or a video."
+        return None, None, None, "Upload images or a video."
     try:
         target_dir, image_paths = prepare_uploads(input_video, input_images, video_sample_fps, max_frames=max_frames)
     except (OSError, ValueError) as error:
-        return None, "None", None, str(error)
+        return None, None, None, str(error)
     progress = f"Kept {len(image_paths)} source frames (limit {max_frames}). Click Reconstruct."
     return None, target_dir, image_paths, progress
 
@@ -125,8 +125,11 @@ def gradio_demo(
     *,
     max_frames=DEFAULT_MAX_FRAMES,
 ):
-    if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
-        raise gr.Error("Please upload images or a video first.")
+    try:
+        directory = upload_directory(target_dir)
+        prediction_save_path = upload_child(directory, "predictions.npz")
+    except (OSError, ValueError) as error:
+        raise gr.Error("Please upload images or a video first.") from error
 
     conf_thres = max(3.0, float(conf_thres))
 
@@ -135,7 +138,6 @@ def gradio_demo(
 
     predictions = run_model(target_dir, model, image_resolution, max_frames)
     frame_count = len(predictions["images"])
-    prediction_save_path = os.path.join(target_dir, "predictions.npz")
     np.savez(prediction_save_path, **predictions)
 
     glbfile = glb_path(
@@ -178,11 +180,11 @@ def glb_path(
     mask_sky,
     max_points_k,
 ):
-    return os.path.join(
-        target_dir,
-        f"scene_conf{conf_thres}_black{mask_black_bg}_white{mask_white_bg}_"
-        f"cam{show_cam}_sky{mask_sky}_max{int(max_points_k)}k.glb",
+    filename = (
+        f"scene_conf{float(conf_thres)}_black{bool(mask_black_bg)}_white{bool(mask_white_bg)}_"
+        f"cam{bool(show_cam)}_sky{bool(mask_sky)}_max{int(max_points_k)}k.glb"
     )
+    return str(upload_child(upload_directory(target_dir), filename))
 
 
 def update_visualization(
@@ -194,11 +196,11 @@ def update_visualization(
     mask_sky,
     max_points_k,
 ):
-    if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
+    try:
+        predictions_path = upload_child(upload_directory(target_dir), "predictions.npz")
+    except (OSError, ValueError):
         return None, "No reconstruction available. Click Reconstruct first."
-
-    predictions_path = os.path.join(target_dir, "predictions.npz")
-    if not os.path.exists(predictions_path):
+    if not predictions_path.is_file():
         return None, "No reconstruction available. Click Reconstruct first."
 
     conf_thres = max(3.0, float(conf_thres))
@@ -326,7 +328,7 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             """
         )
 
-        target_dir_output = gr.Textbox(label="Target Dir", visible=False, value="None")
+        target_dir_output = gr.State(value=None)
 
         with gr.Row():
             with gr.Column(scale=2):
