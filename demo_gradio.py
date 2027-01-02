@@ -219,19 +219,26 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
     prepare = partial(update_gallery_on_upload, max_frames=max_frames)
     predict = partial(_predict, model=model, image_resolution=image_resolution, max_frames=max_frames)
 
-    async def start_submit(session):
-        session.start_submit()
+    def session_for(request: gr.Request) -> DemoSession:
+        # Adding State as an input changes the required positional arguments
+        # on raw HTTP and queue calls, even though the API schema hides it.
+        if not request.session_hash:
+            return DemoSession()
+        return demo.state_holder[request.session_hash][session_state._id]
+
+    async def start_submit(request: gr.Request):
+        session_for(request).start_submit()
         return clear_model3d()
 
-    async def show_submit_log(session):
-        return update_log() if session.submit_is_current() else gr.skip()
+    async def show_submit_log(request: gr.Request):
+        return update_log() if session_for(request).submit_is_current() else gr.skip()
 
-    async def start_visualization(session):
-        session.start_visualization()
+    async def start_visualization(request: gr.Request):
+        session_for(request).start_visualization()
         return update_visual_log()
 
-    async def update_gallery(input_video, input_images, video_sample_fps, session):
-        return await session.prepare(prepare, input_video, input_images, video_sample_fps)
+    async def update_gallery(input_video, input_images, video_sample_fps, request: gr.Request):
+        return await session_for(request).prepare(prepare, input_video, input_images, video_sample_fps)
 
     async def reconstruct(session, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k):
         return await session.reconstruct(
@@ -243,7 +250,8 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             update_visualization, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k
         )
 
-    async def clear_session(session):
+    async def clear_session(request: gr.Request):
+        session = session_for(request)
         session.clear()
         return session
 
@@ -336,7 +344,7 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
                         scale=1,
                     )
 
-                clear_btn.click(clear_session, session_state, session_state, api_name="lambda", show_api=False)
+                clear_btn.click(clear_session, [], session_state, api_name="lambda", show_api=False)
 
                 with gr.Row():
                     conf_thres = gr.Slider(
@@ -397,17 +405,17 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
         for source in (input_video, input_images, video_sample_fps):
             source.change(
                 fn=update_gallery,
-                inputs=[input_video, input_images, video_sample_fps, session_state],
+                inputs=[input_video, input_images, video_sample_fps],
                 api_name="partial",
                 outputs=[reconstruction_output, session_state, image_gallery, log_output],
             )
 
         view_inputs = [session_state, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k]
         submit_btn.click(
-            fn=start_submit, api_name="clear_model3d", inputs=[session_state], outputs=[reconstruction_output]
+            fn=start_submit, api_name="clear_model3d", inputs=[], outputs=[reconstruction_output]
         ).then(
             fn=show_submit_log, api_name="update_log",
-            inputs=[session_state],
+            inputs=[],
             outputs=[log_output],
         ).then(
             fn=reconstruct,
@@ -416,7 +424,7 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
         )
 
         update_visual_btn.click(
-            fn=start_visualization, api_name="update_visual_log", inputs=[session_state], outputs=[log_output]
+            fn=start_visualization, api_name="update_visual_log", inputs=[], outputs=[log_output]
         ).then(
             fn=visualize,
             api_name="update_visualization",

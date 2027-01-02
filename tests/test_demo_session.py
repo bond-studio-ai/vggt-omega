@@ -42,6 +42,7 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
 
     async def enqueue(self, name, data, session="gallery"):
         fn = self.functions[name]
+        self.assertEqual(len(fn.inputs), len(data))
         request = Request(
             {
                 "type": "http",
@@ -85,12 +86,12 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
             patch.object(demo_gradio, "predictions_to_glb") as render,
         ):
             render.return_value.export.side_effect = lambda file_obj: Path(file_obj).write_bytes(b"model")
-            await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))
+            await self.result(await self.enqueue("partial", [None, [self.image], 1]))
             old = next(Path("demo_outputs").iterdir())
             inference = await self.enqueue("reconstruct", self.settings)
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-                resampled = await self.result(await self.enqueue("partial_2", [None, [self.image], 2, None]))
+                resampled = await self.result(await self.enqueue("partial_2", [None, [self.image], 2]))
                 self.assertIn("Kept 1", resampled.output["data"][-1])
                 self.assertTrue(old.exists())
             finally:
@@ -104,7 +105,7 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
             )
             other = await self.enqueue("update_visualization", self.settings, session="other")
             self.assertIsNone((await self.result(other, session="other")).output["data"][0])
-            await self.result(await self.enqueue("lambda", [None]))
+            await self.result(await self.enqueue("lambda", []))
             self.assertFalse(list(Path("demo_outputs").iterdir()))
 
     async def test_controls_wait_for_inference_and_retry_replaces_all_renders(self):
@@ -131,7 +132,7 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
                 )
 
             render.side_effect = export
-            await self.result(await self.enqueue("partial_1", [None, [self.image], 1, None]))
+            await self.result(await self.enqueue("partial_1", [None, [self.image], 1]))
             inference = await self.enqueue("reconstruct", self.settings)
             self.assertTrue(await asyncio.to_thread(entered.wait, 5))
             alternate = [None, 30, *self.settings[2:]]
@@ -197,12 +198,12 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await session.visualize(delayed_render))[0])
 
     async def test_replacing_gallery_between_button_and_followup_cancels_both_actions(self):
-        await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))
-        await self.result(await self.enqueue("clear_model3d", [None]))
-        await self.result(await self.enqueue("update_visual_log", [None]))
-        await self.result(await self.enqueue("partial_2", [None, [self.image], 2, None]))
+        await self.result(await self.enqueue("partial", [None, [self.image], 1]))
+        await self.result(await self.enqueue("clear_model3d", []))
+        await self.result(await self.enqueue("update_visual_log", []))
+        await self.result(await self.enqueue("partial_2", [None, [self.image], 2]))
         with patch.object(demo_gradio, "run_model") as predict:
-            for name, data in (("update_log", [None]), ("reconstruct", self.settings),
+            for name, data in (("update_log", []), ("reconstruct", self.settings),
                                ("update_visualization", self.settings)):
                 result = await self.result(await self.enqueue(name, data))
                 self.assertTrue(result.success)
@@ -210,7 +211,7 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
             predict.assert_not_called()
 
     async def test_initial_export_is_retryable_from_saved_predictions(self):
-        await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))
+        await self.result(await self.enqueue("partial", [None, [self.image], 1]))
         with (
             patch.object(demo_gradio, "run_model", return_value={"images": np.array([1])}) as predict,
             patch.object(demo_gradio, "predictions_to_glb") as render,
@@ -228,7 +229,7 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
             predict.assert_called_once()
 
     async def test_interrupted_export_is_not_cached_and_can_be_retried(self):
-        await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))
+        await self.result(await self.enqueue("partial", [None, [self.image], 1]))
         with (
             patch.object(demo_gradio, "run_model", return_value={"images": np.array([1])}),
             patch.object(demo_gradio, "predictions_to_glb") as render,
