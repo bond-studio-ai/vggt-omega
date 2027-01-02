@@ -186,7 +186,7 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(Path(directory).is_dir())
             return "old.glb", "old result"
 
-        await session.reconstruct(lambda directory: ("result.glb", "done"))
+        await session.reconstruct(lambda directory: {}, lambda directory, predictions: ("result.glb", "done"))
         render = asyncio.create_task(session.visualize(delayed_render))
         try:
             self.assertTrue(await asyncio.to_thread(started.wait, 5))
@@ -195,6 +195,37 @@ class DemoQueueTest(unittest.IsolatedAsyncioTestCase):
             release.set()
         self.assertEqual(await render, gr.skip())
         self.assertIsNone((await session.visualize(delayed_render))[0])
+
+    async def test_replacing_gallery_between_button_and_followup_cancels_both_actions(self):
+        await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))
+        await self.result(await self.enqueue("clear_model3d", [None]))
+        await self.result(await self.enqueue("update_visual_log", [None]))
+        await self.result(await self.enqueue("partial_2", [None, [self.image], 2, None]))
+        with patch.object(demo_gradio, "run_model") as predict:
+            for name, data in (("update_log", [None]), ("reconstruct", self.settings),
+                               ("update_visualization", self.settings)):
+                result = await self.result(await self.enqueue(name, data))
+                self.assertTrue(result.success)
+                self.assertEqual(result.output["data"][0], gr.skip())
+            predict.assert_not_called()
+
+    async def test_initial_export_is_retryable_from_saved_predictions(self):
+        await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))
+        with (
+            patch.object(demo_gradio, "run_model", return_value={"images": np.array([1])}) as predict,
+            patch.object(demo_gradio, "predictions_to_glb") as render,
+        ):
+            def fail(file_obj):
+                Path(file_obj).write_bytes(b"partial")
+                raise ValueError("failed initial export")
+
+            render.return_value.export.side_effect = fail
+            self.assertFalse((await self.result(await self.enqueue("reconstruct", self.settings))).success)
+            self.assertFalse(list(Path("demo_outputs").rglob("*.glb")))
+            render.return_value.export.side_effect = lambda file_obj: Path(file_obj).write_bytes(b"complete")
+            retry = await self.result(await self.enqueue("update_visualization", self.settings))
+            self.assertEqual(Path(retry.output["data"][0]["path"]).read_bytes(), b"complete")
+            predict.assert_called_once()
 
     async def test_interrupted_export_is_not_cached_and_can_be_retried(self):
         await self.result(await self.enqueue("partial", [None, [self.image], 1, None]))

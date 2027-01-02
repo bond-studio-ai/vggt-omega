@@ -103,30 +103,37 @@ def gradio_demo(
     *,
     max_frames=DEFAULT_MAX_FRAMES,
 ):
+    predictions = _predict(target_dir, model, image_resolution, max_frames)
+    return _render_reconstruction(
+        target_dir, predictions, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k
+    )
+
+
+def _predict(target_dir, model, image_resolution, max_frames):
     try:
         directory = upload_directory(target_dir)
         prediction_save_path = upload_child(directory, "predictions.npz")
     except (OSError, ValueError) as error:
         raise gr.Error("Please upload images or a video first.") from error
 
-    conf_thres = max(3.0, float(conf_thres))
-
     gc.collect()
     torch.cuda.empty_cache()
 
     predictions = run_model(target_dir, model, image_resolution, max_frames)
-    frame_count = len(predictions["images"])
     np.savez(prediction_save_path, **predictions)
+    return predictions
 
-    glbfile = glb_path(
-        target_dir,
-        conf_thres,
-        mask_black_bg,
-        mask_white_bg,
-        show_cam,
-        mask_sky,
-        max_points_k,
-    )
+
+def _render_reconstruction(target_dir, predictions, *settings):
+    path = _export_scene(target_dir, predictions, *settings)
+    gc.collect()
+    torch.cuda.empty_cache()
+    return path, f"Reconstruction complete: {len(predictions['images'])} frames."
+
+
+def _export_scene(target_dir, predictions, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k):
+    conf_thres = max(3.0, float(conf_thres))
+    path = glb_path(target_dir, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k)
     scene = predictions_to_glb(
         predictions,
         conf_thres=conf_thres,
@@ -137,16 +144,12 @@ def gradio_demo(
         target_dir=target_dir,
         max_points=int(max_points_k * 1000),
     )
-    scene.export(file_obj=glbfile)
-
-    del predictions
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    return (
-        glbfile,
-        f"Reconstruction complete: {frame_count} frames.",
-    )
+    try:
+        scene.export(file_obj=path)
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        raise
+    return path
 
 
 def glb_path(
@@ -181,36 +184,12 @@ def update_visualization(
     if not predictions_path.is_file():
         return NO_RECONSTRUCTION
 
-    conf_thres = max(3.0, float(conf_thres))
-
-    glbfile = glb_path(
-        target_dir,
-        conf_thres,
-        mask_black_bg,
-        mask_white_bg,
-        show_cam,
-        mask_sky,
-        max_points_k,
-    )
+    settings = (max(3.0, float(conf_thres)), mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k)
+    glbfile = glb_path(target_dir, *settings)
     if not os.path.exists(glbfile):
         with np.load(predictions_path) as loaded:
             predictions = {key: np.array(loaded[key]) for key in loaded.files}
-        scene = predictions_to_glb(
-            predictions,
-            conf_thres=conf_thres,
-            mask_black_bg=mask_black_bg,
-            mask_white_bg=mask_white_bg,
-            show_cam=show_cam,
-            mask_sky=mask_sky,
-            target_dir=target_dir,
-            max_points=int(max_points_k * 1000),
-        )
-        try:
-            scene.export(file_obj=glbfile)
-        except Exception:
-            Path(glbfile).unlink(missing_ok=True)
-            raise
-
+        _export_scene(target_dir, predictions, *settings)
     return glbfile, "Visualization updated."
 
 
@@ -238,15 +217,25 @@ desert_road_video = "examples/desert_road.mp4"
 
 def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRAMES):
     prepare = partial(update_gallery_on_upload, max_frames=max_frames)
-    run = partial(gradio_demo, model=model, image_resolution=image_resolution, max_frames=max_frames)
+    predict = partial(_predict, model=model, image_resolution=image_resolution, max_frames=max_frames)
+
+    async def start_submit(session):
+        session.start_submit()
+        return clear_model3d()
+
+    async def show_submit_log(session):
+        return update_log() if session.submit_is_current() else gr.skip()
+
+    async def start_visualization(session):
+        session.start_visualization()
+        return update_visual_log()
 
     async def update_gallery(input_video, input_images, video_sample_fps, session):
         return await session.prepare(prepare, input_video, input_images, video_sample_fps)
 
     async def reconstruct(session, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k):
         return await session.reconstruct(
-            run, conf_thres=conf_thres, mask_black_bg=mask_black_bg, mask_white_bg=mask_white_bg,
-            show_cam=show_cam, mask_sky=mask_sky, max_points_k=max_points_k,
+            predict, _render_reconstruction, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k,
         )
 
     async def visualize(session, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k):
@@ -414,9 +403,11 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             )
 
         view_inputs = [session_state, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k]
-        submit_btn.click(fn=clear_model3d, inputs=[], outputs=[reconstruction_output]).then(
-            fn=update_log,
-            inputs=[],
+        submit_btn.click(
+            fn=start_submit, api_name="clear_model3d", inputs=[session_state], outputs=[reconstruction_output]
+        ).then(
+            fn=show_submit_log, api_name="update_log",
+            inputs=[session_state],
             outputs=[log_output],
         ).then(
             fn=reconstruct,
@@ -424,7 +415,9 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             outputs=[reconstruction_output, log_output],
         )
 
-        update_visual_btn.click(fn=update_visual_log, inputs=[], outputs=[log_output]).then(
+        update_visual_btn.click(
+            fn=start_visualization, api_name="update_visual_log", inputs=[session_state], outputs=[log_output]
+        ).then(
             fn=visualize,
             api_name="update_visualization",
             inputs=view_inputs,
