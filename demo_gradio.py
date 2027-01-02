@@ -8,16 +8,25 @@ import argparse
 import gc
 import os
 from functools import partial
+from pathlib import Path
 
 import gradio as gr
 import numpy as np
 import torch
 
-from demo_inputs import DEFAULT_MAX_FRAMES, list_input_paths, prepare_uploads, upload_child, upload_directory
-from visual_util import predictions_to_glb
+from demo_inputs import (
+    DEFAULT_MAX_FRAMES,
+    list_input_paths,
+    prepare_uploads,
+    upload_child,
+    upload_directory,
+)
+from demo_session import NO_RECONSTRUCTION, DemoSession
 from vggt_omega.models import VGGTOmega
+from vggt_omega.utils.geometry import unproject_depth_map_to_point_map
 from vggt_omega.utils.load_fn import load_and_preprocess_images
 from vggt_omega.utils.pose_enc import encoding_to_camera
+from visual_util import predictions_to_glb
 
 
 def load_model(checkpoint_path: str) -> VGGTOmega:
@@ -68,37 +77,6 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int, max_fram
 
     torch.cuda.empty_cache()
     return predictions_np
-
-
-def unproject_depth_map_to_point_map(depth_map: np.ndarray, extrinsic: np.ndarray, intrinsic: np.ndarray) -> np.ndarray:
-    depth = depth_map[..., 0]
-    num_frames, height, width = depth.shape
-
-    y, x = np.meshgrid(np.arange(height), np.arange(width), indexing="ij")
-    x = np.broadcast_to(x[None], (num_frames, height, width))
-    y = np.broadcast_to(y[None], (num_frames, height, width))
-
-    fx = intrinsic[:, 0, 0][:, None, None]
-    fy = intrinsic[:, 1, 1][:, None, None]
-    cx = intrinsic[:, 0, 2][:, None, None]
-    cy = intrinsic[:, 1, 2][:, None, None]
-
-    camera_points = np.stack(
-        [
-            (x - cx) / fx * depth,
-            (y - cy) / fy * depth,
-            depth,
-        ],
-        axis=-1,
-    )
-
-    rotation = extrinsic[:, :3, :3]
-    translation = extrinsic[:, :3, 3]
-    return np.einsum(
-        "sij,shwj->shwi",
-        np.transpose(rotation, (0, 2, 1)),
-        camera_points - translation[:, None, None, :],
-    )
 
 
 def update_gallery_on_upload(input_video, input_images, video_sample_fps, *, max_frames=DEFAULT_MAX_FRAMES):
@@ -199,9 +177,9 @@ def update_visualization(
     try:
         predictions_path = upload_child(upload_directory(target_dir), "predictions.npz")
     except (OSError, ValueError):
-        return None, "No reconstruction available. Click Reconstruct first."
+        return NO_RECONSTRUCTION
     if not predictions_path.is_file():
-        return None, "No reconstruction available. Click Reconstruct first."
+        return NO_RECONSTRUCTION
 
     conf_thres = max(3.0, float(conf_thres))
 
@@ -227,7 +205,11 @@ def update_visualization(
             target_dir=target_dir,
             max_points=int(max_points_k * 1000),
         )
-        scene.export(file_obj=glbfile)
+        try:
+            scene.export(file_obj=glbfile)
+        except Exception:
+            Path(glbfile).unlink(missing_ok=True)
+            raise
 
     return glbfile, "Visualization updated."
 
@@ -255,29 +237,26 @@ desert_road_video = "examples/desert_road.mp4"
 
 
 def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRAMES):
-    update_gallery = partial(update_gallery_on_upload, max_frames=max_frames)
+    prepare = partial(update_gallery_on_upload, max_frames=max_frames)
+    run = partial(gradio_demo, model=model, image_resolution=image_resolution, max_frames=max_frames)
 
-    def reconstruct(
-        target_dir,
-        conf_thres,
-        mask_black_bg,
-        mask_white_bg,
-        show_cam,
-        mask_sky,
-        max_points_k,
-    ):
-        return gradio_demo(
-            target_dir,
-            model,
-            image_resolution,
-            conf_thres,
-            mask_black_bg,
-            mask_white_bg,
-            show_cam,
-            mask_sky,
-            max_points_k,
-            max_frames=max_frames,
+    async def update_gallery(input_video, input_images, video_sample_fps, session):
+        return await session.prepare(prepare, input_video, input_images, video_sample_fps)
+
+    async def reconstruct(session, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k):
+        return await session.reconstruct(
+            run, conf_thres=conf_thres, mask_black_bg=mask_black_bg, mask_white_bg=mask_white_bg,
+            show_cam=show_cam, mask_sky=mask_sky, max_points_k=max_points_k,
         )
+
+    async def visualize(session, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k):
+        return await session.visualize(
+            update_visualization, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k
+        )
+
+    async def clear_session(session):
+        session.clear()
+        return session
 
     theme = gr.themes.Ocean()
     theme.set(
@@ -328,7 +307,7 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             """
         )
 
-        target_dir_output = gr.State(value=None)
+        session_state = gr.State(DemoSession(), delete_callback=DemoSession.clear)
 
         with gr.Row():
             with gr.Column(scale=2):
@@ -364,9 +343,11 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
                     submit_btn = gr.Button("Reconstruct", scale=1, variant="primary")
                     update_visual_btn = gr.Button("Update Visual", scale=1)
                     clear_btn = gr.ClearButton(
-                        [input_video, input_images, reconstruction_output, log_output, target_dir_output, image_gallery],
+                        [input_video, input_images, reconstruction_output, log_output, image_gallery],
                         scale=1,
                     )
+
+                clear_btn.click(clear_session, session_state, session_state, api_name="lambda", show_api=False)
 
                 with gr.Row():
                     conf_thres = gr.Slider(
@@ -397,31 +378,6 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             [desert_road_video, 1.0, [], 50.0, False, False, True, True, 1000],
         ]
 
-        def example_pipeline(
-            input_video,
-            video_sample_fps,
-            input_images,
-            conf_thres,
-            mask_black_bg,
-            mask_white_bg,
-            show_cam,
-            mask_sky,
-            max_points_k,
-        ):
-            _, target_dir, image_paths, progress = update_gallery(input_video, input_images, video_sample_fps)
-            if not image_paths:
-                return None, progress, target_dir, None
-            glbfile, log_msg = reconstruct(
-                target_dir,
-                conf_thres,
-                mask_black_bg,
-                mask_white_bg,
-                show_cam,
-                mask_sky,
-                max_points_k,
-            )
-            return glbfile, log_msg, target_dir, image_paths
-
         gr.Markdown("Click any row to load an example.")
 
         gr.Examples(
@@ -440,59 +396,38 @@ def build_ui(model: VGGTOmega, image_resolution: int, max_frames=DEFAULT_MAX_FRA
             outputs=[
                 reconstruction_output,
                 log_output,
-                target_dir_output,
+                session_state,
                 image_gallery,
             ],
-            fn=example_pipeline,
+            run_on_click=False,
             cache_examples=False,
             examples_per_page=50,
         )
 
-        input_video.change(
-            fn=update_gallery,
-            inputs=[input_video, input_images, video_sample_fps],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
-        )
-        input_images.change(
-            fn=update_gallery,
-            inputs=[input_video, input_images, video_sample_fps],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
-        )
-        video_sample_fps.change(
-            fn=update_gallery,
-            inputs=[input_video, input_images, video_sample_fps],
-            outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
-        )
+        # Preserve the existing Gradio API names for the three upload events.
+        for source in (input_video, input_images, video_sample_fps):
+            source.change(
+                fn=update_gallery,
+                inputs=[input_video, input_images, video_sample_fps, session_state],
+                api_name="partial",
+                outputs=[reconstruction_output, session_state, image_gallery, log_output],
+            )
 
+        view_inputs = [session_state, conf_thres, mask_black_bg, mask_white_bg, show_cam, mask_sky, max_points_k]
         submit_btn.click(fn=clear_model3d, inputs=[], outputs=[reconstruction_output]).then(
             fn=update_log,
             inputs=[],
             outputs=[log_output],
         ).then(
             fn=reconstruct,
-            inputs=[
-                target_dir_output,
-                conf_thres,
-                mask_black_bg,
-                mask_white_bg,
-                show_cam,
-                mask_sky,
-                max_points_k,
-            ],
+            inputs=view_inputs,
             outputs=[reconstruction_output, log_output],
         )
 
         update_visual_btn.click(fn=update_visual_log, inputs=[], outputs=[log_output]).then(
-            fn=update_visualization,
-            inputs=[
-                target_dir_output,
-                conf_thres,
-                mask_black_bg,
-                mask_white_bg,
-                show_cam,
-                mask_sky,
-                max_points_k,
-            ],
+            fn=visualize,
+            api_name="update_visualization",
+            inputs=view_inputs,
             outputs=[reconstruction_output, log_output],
         )
 
